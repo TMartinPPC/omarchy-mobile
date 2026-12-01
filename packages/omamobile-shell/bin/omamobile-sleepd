@@ -147,7 +147,18 @@ wake_reason() {
   echo "IRQ $irq:${name:- (unknown)}"
 }
 
+# Total interrupts across all CPUs for MediaTek PMIC power keys (mtk-pmic-keys),
+# empty on devices without one. When the power key is a sub-IRQ of a chained
+# PMIC irqchip (mt6358-irq / mt6397-irq), /sys/power/pm_wakeup_irq records the
+# parent IRQ, which is shared with the RTC and other PMIC sources. Comparing
+# this sum across a suspend tells a power-key wake apart from an RTC wake.
+pmic_key_count() {
+  awk '$NF == "mtk-pmic-keys" { for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) s += $i; found = 1 }
+       END { if (found) print s + 0 }' "$proc/interrupts" 2>/dev/null
+}
+
 request() {
+  [[ -n ${last_pmic_keys:-} ]] && last_pmic_keys=$(pmic_key_count)
   log "sleeping ($1)"
   # The lock goes back to its glance view before the freeze, for a screen
   # that went dark some way that didn't tell it (patches/omarchy/0023): the
@@ -213,8 +224,10 @@ want_now=0
 evt=0
 watch() {
   local t ok fail woke last_ok last_fail off_since= deadline=0 requested=-1 cause= said= reason now_at= refused_at=
+  local last_pmic_keys pmic_keys pmic_key_woke
   last_ok=$(count success)
   last_fail=$(count fail)
+  last_pmic_keys=$(pmic_key_count)
   panel=$(omarchy-hw-display 2>/dev/null) || panel=
   trap 'want_now=1 evt=1' USR1
   trap 'resumed_evt=1 evt=1' USR2
@@ -245,10 +258,22 @@ watch() {
       # as that press would have (omamobile-keys ignores the press itself if
       # it does arrive, so the screen doesn't go straight back off).
       # The key's gpio-keys label names the line: KEY_POWER on the Pixel 7
-      # Pro's device tree, "Power" on the Pixel 9a's.
-      if [[ $woke =~ [[:space:]](KEY_POWER|Power)$ ]] && command -v omamobile-keys >/dev/null; then
-        log "a power-key wake: lighting the lock screen"
-        omamobile-keys wake >/dev/null 2>&1 &
+      # Pro's device tree, "Power" on the Pixel 9a's. On MediaTek PMICs
+      # (mt6358-irq / mt6397-irq) the power key is a chained sub-IRQ
+      # (mtk-pmic-keys) under the parent PMIC IRQ, so check its count delta.
+      pmic_key_woke=0
+      if [[ -n $last_pmic_keys ]]; then
+        pmic_keys=$(pmic_key_count)
+        if [[ $woke =~ [[:space:]]mt63(58|97)-irq$ && -n $pmic_keys ]] && ((pmic_keys > last_pmic_keys)); then
+          pmic_key_woke=1
+        fi
+        last_pmic_keys=${pmic_keys:-$last_pmic_keys}
+      fi
+      if ((pmic_key_woke)) || [[ $woke =~ [[:space:]](KEY_POWER|Power|mtk-pmic-keys)$ ]]; then
+        if command -v omamobile-keys >/dev/null; then
+          log "a power-key wake: lighting the lock screen"
+          omamobile-keys wake >/dev/null 2>&1 &
+        fi
       fi
       # Any wake that leaves the screen off and locked is dark: back to
       # sleep after the grace. A power-key wake lights the screen and
@@ -265,6 +290,7 @@ watch() {
     [[ -n $now_at ]] && ((t - now_at > 5)) && now_at=
     if ! enabled || ! screen_off || ! secure; then
       off_since= said= requested=-1
+      [[ -n $last_pmic_keys ]] && last_pmic_keys=$(pmic_key_count)
       if [[ -n $now_at ]]; then pause "$poll"; else pause "$idle_poll"; fi
       continue
     fi
@@ -285,6 +311,7 @@ watch() {
         request "$cause"
       fi
     fi
+    [[ -n $last_pmic_keys ]] && no_resume && last_pmic_keys=$(pmic_key_count)
     pause "$poll"
   done
 }
