@@ -187,6 +187,15 @@ grep -c '^omamobile-keys wake' "$t/log" >/dev/null || fail "a chained mt6358-irq
 reset; mtk_irqs 8; echo 160 >"$t/wake_irq"; watch 700
 grep -c '^omamobile-keys' "$t/log" >/dev/null && fail "a chained mt6358-irq wake without mtk-pmic-keys (e.g. RTC) stays dark"
 [[ $(suspends) -ge 2 ]] || fail "a dark mt6358-irq wake sleeps again after the grace"
+# If mtk-pmic-keys rises right before request() suspends (e.g. a power press
+# during the refusal checks), request() refreshes the baseline so a later
+# unchanged mt6358-irq (RTC) wake still stays dark.
+reset; mtk_irqs 8; echo 160 >"$t/wake_irq"
+fake ss 'sed -i "s/ 187: *8 / 187:          9 /" "$T/proc/interrupts"; cat "$T/ssh"'
+watch 700
+fake ss 'cat "$T/ssh"'
+grep -c '^omamobile-keys' "$t/log" >/dev/null && fail "an mtk-pmic-keys rise before request() does not make a later RTC mt6358-irq wake light the PIN pad"
+[[ $(suspends) -ge 2 ]] || fail "an RTC mt6358-irq wake after an awake power press still sleeps again"
 # A failed suspend is logged and retried no sooner than 30 s later.
 reset
 fake systemctl 'echo "systemctl $* at $(cat "$T/clock")" >>"$T/log"
